@@ -1,5 +1,5 @@
 """Adaptive command sampling for locomotion environments."""
 
-from .grid_adaptive import GridAdaptiveCurriculum
+from .speed import SpeedCurriculum
 
-__all__ = ["GridAdaptiveCurriculum"]
+__all__ = ["SpeedCurriculum"]

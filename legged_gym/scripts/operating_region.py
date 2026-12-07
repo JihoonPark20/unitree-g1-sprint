@@ -1,9 +1,9 @@
 """Place saved evaluation trajectories on each joint's actuator torque-speed envelope.
 
-    python -m legged_gym.scripts.operating_region run.json [--envelope-velocity-scale S] [--envelope-torque-scale S]
+    python -m legged_gym.scripts.operating_region run.json
 
-The report must come from sprint-evaluate --save-trajectories. The envelope defaults to the one the run
-applied, then to the checkpoint's run_config.json and SprintCfg. The scale options multiply it.
+The report must come from sprint-evaluate --save-trajectories. The envelope is the one the run applied,
+otherwise the checkpoint's run_config.json and SprintCfg.
 """
 
 import argparse
@@ -31,13 +31,15 @@ def load(report_path):
     names = list(np.load(files[0])["control_joint_names"])
     data = {key: np.concatenate([np.load(f)[key].reshape(-1, len(names)) for f in files])
             for key in ("applied_torque", "requested_torque", "joint_velocity")}
+    if not len(data["joint_velocity"]):
+        raise ValueError("No measured samples: every trial failed before measurement started")
     config = Path(report["checkpoint"]).parent / "run_config.json"
     control = json.loads(config.read_text())["env"]["control"]
     return report, names, data, control
 
 
-def region(names, data, control, used=None, velocity_scale=None, torque_scale=None):
-    """`used` is the envelope recorded in the report; the scales multiply it."""
+def region(names, data, control, used=None):
+    """`used` is the envelope recorded in the report."""
     if used:
         models = used["model"]
         y1, y2, x1, x2 = (np.asarray(used[k], dtype=float) for k in ("y1", "y2", "x1", "x2"))
@@ -45,10 +47,7 @@ def region(names, data, control, used=None, velocity_scale=None, torque_scale=No
         table = actuator_table(names, control.get("joint_actuators", SprintCfg.control.joint_actuators),
                                control.get("actuator_models", SprintCfg.control.actuator_models))
         models = table["model"]
-        v, t = control.get("envelope_velocity_scale", 1.0), control.get("envelope_torque_scale", 1.0)
-        y1, y2, x1, x2 = table["y1"] * t, table["y2"] * t, table["x1"] * v, table["x2"] * v
-    v, t = velocity_scale or 1.0, torque_scale or 1.0
-    y1, y2, x1, x2 = y1 * t, y2 * t, x1 * v, x2 * v
+        y1, y2, x1, x2 = table["y1"], table["y2"], table["x1"], table["x2"]
     effort = joint_parameters(names, control["effort_limits"])
     tau, req, vel = data["applied_torque"], data["requested_torque"], data["joint_velocity"]
     lo, hi = envelope_bounds(y1, y2, x1, x2, vel)
@@ -72,14 +71,12 @@ def region(names, data, control, used=None, velocity_scale=None, torque_scale=No
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("report", type=Path)
-    parser.add_argument("--envelope-velocity-scale", type=float, help="Multiply x1 and x2")
-    parser.add_argument("--envelope-torque-scale", type=float, help="Multiply y1 and y2")
     parser.add_argument("--joints", nargs="+", default=DEFAULT_JOINTS)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     report, names, data, control = load(args.report)
     used = report["protocol"].get("torque_speed_envelope")
-    rows = region(names, data, control, used, args.envelope_velocity_scale, args.envelope_torque_scale)
+    rows = region(names, data, control, used)
     result = dict(report=str(args.report.resolve()), samples=len(data["joint_velocity"]),
                   envelope_applied_in_run=used is not None, joints=rows)
     if args.output:

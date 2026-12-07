@@ -10,7 +10,6 @@ from datetime import datetime
 from importlib.metadata import version
 from pathlib import Path
 
-import numpy as np
 import torch
 from rsl_rl.runners import OnPolicyRunner
 
@@ -36,7 +35,7 @@ ACTUATOR_CONTRACT_KEYS = ("torque_speed_curve", "actuator_friction", "actuator_a
 def policy_contract(env):
     """Fields that must match when a saved policy is applied to this task."""
     contract = {
-        "version": 2,
+        "version": 4,
         "robot": env.cfg.asset.file,
         "joint_names": env.dof_names,
         "action_joint_names": env.action_dof_names,
@@ -56,21 +55,10 @@ def policy_contract(env):
         "torque_speed_curve": getattr(env, "_envelope", None) is not None,
         "armature": env.cfg.control.armature,
         "frictionloss": env.cfg.control.frictionloss,
+        "residual_limits_rad": env.residual_limits.tolist(),
+        "reference_velocity": "phase_central_difference",
+        "reference_lookahead": "velocity_interpolated_substeps",
     }
-    if getattr(env, "residual_limits", None) is not None:
-        contract["version"] = 3
-        contract["residual_limits_rad"] = env.residual_limits.tolist()
-    if getattr(env, "residual_limits_high", None) is not None:
-        contract["residual_limits_high_rad"] = env.residual_limits_high.tolist()
-        contract["residual_schedule_mps"] = list(env.residual_schedule)
-    if getattr(env.cfg.control, "reference_velocity", False):
-        contract["reference_velocity"] = "phase_central_difference"
-    if getattr(env.cfg.control, "reference_lookahead", False):
-        contract["reference_lookahead"] = "velocity_interpolated_substeps"
-    calibration = getattr(env.reference, "speed_calibration", None) if hasattr(env, "reference") else None
-    if calibration is not None:
-        contract["prior_speed_calibration"] = {"robot_speeds": np.round(calibration[0], 3).tolist(),
-                                               "prior_speeds": np.round(calibration[1], 3).tolist()}
     return contract
 
 
@@ -134,23 +122,14 @@ class LeggedOnPolicyRunner(OnPolicyRunner):
         checkpoint = torch.load(path, weights_only=False, map_location="cpu")
         metadata = (checkpoint.get("infos") or {}).get("legged_gym")
         saved = (metadata or {}).get("contract", {})
-        # Action bounds may only widen: every action the saved policy could issue then maps to the same PD target.
-        widened = lambda key, value: (
-            saved.get(key) is not None and np.shape(saved[key]) == np.shape(value)
-            and bool(np.all(np.asarray(value) >= np.asarray(saved[key])))
-        )
         current = policy_contract(self.env)
         unsupported = sorted(set(saved) - set(current) - set(ACTUATOR_CONTRACT_KEYS))
         if unsupported:
             # Snapshot keys this code does not know are dropped from the config, so the policy would run under
             # a different controller than it was trained with.
             raise ValueError(f"Checkpoint was trained with settings this code does not support: {unsupported}")
-        # A new speed schedule only widens (high >= low is enforced by the env).
-        added_schedule = lambda key: key in ("residual_limits_high_rad", "residual_schedule_mps") and key not in saved
         if metadata is None or any(
-            saved.get(key) != value and not added_schedule(key)
-            and not (key in ("clip_actions", "residual_limits_rad", "residual_limits_high_rad") and widened(key, value))
-            for key, value in current.items() if key not in ACTUATOR_CONTRACT_KEYS
+            saved.get(key) != value for key, value in current.items() if key not in ACTUATOR_CONTRACT_KEYS
         ):
             raise ValueError("Checkpoint policy contract does not match this robot/configuration")
         del checkpoint
@@ -187,8 +166,7 @@ class TaskRegistry:
         train_cfg = deepcopy(self.train_cfgs[name])
         if args is not None and (getattr(args, "resume", False) or getattr(args, "checkpoint_path", None)):
             if not getattr(args, "checkpoint_path", None):
-                experiment = getattr(args, "experiment_name", None) or train_cfg.runner.experiment_name
-                root = LOG_DIR / experiment
+                root = LOG_DIR / train_cfg.runner.experiment_name
                 args.checkpoint_path = get_load_path(root, args.load_run, args.checkpoint)
             snapshot_path = Path(args.checkpoint_path).resolve().parent / "run_config.json"
             if snapshot_path.is_file():
@@ -201,43 +179,9 @@ class TaskRegistry:
                     snapshot["env"]["env"]["num_actions"] != env_cfg.env.num_actions
                     or snapshot["env"]["asset"].get("action_joint_names") != env_cfg.asset.action_joint_names
                 ):
-                    raise ValueError(
-                        "Checkpoint action joints do not match the wrist-held policy (23 actions). "
-                        "Old 29-action checkpoints cannot be resumed or played with this configuration. "
-                        "Start a new training run without --resume or --checkpoint_path."
-                    )
-                legacy_rewards = "tracking_ang_sigma" not in snapshot["env"]["rewards"]
-                if (
-                    not getattr(args, "play", False)
-                    and snapshot["env"]["commands"].get("curriculum_kind") != "rlvrl_grid"
-                ):
-                    raise ValueError(
-                        "Checkpoint does not use the supported RLvRL grid curriculum. "
-                        "Use playback/evaluation or start a new training run."
-                    )
+                    raise ValueError("Checkpoint action joints do not match this configuration")
                 update_class_from_dict(env_cfg, snapshot["env"], strict=False)
                 update_class_from_dict(train_cfg, snapshot["train"], strict=False)
-                # Missing snapshot fields must not inherit tighter new defaults:
-                # old checkpoint playback keeps its original action semantics.
-                env_cfg.control.residual_limits = snapshot["env"]["control"].get("residual_limits")
-                env_cfg.control.reference_velocity = snapshot["env"]["control"].get("reference_velocity", False)
-                env_cfg.commands.curriculum_progress = snapshot["env"]["commands"].get("curriculum_progress")
-                env_cfg.rewards.signed_feet_distance = snapshot["env"]["rewards"].get("signed_feet_distance", False)
-                env_cfg.rewards.air_height_command_gate = snapshot["env"]["rewards"].get("air_height_command_gate", False)
-                env_cfg.termination.terminate_on_feet_crossing = snapshot["env"]["termination"].get("terminate_on_feet_crossing", False)
-                env_cfg.reference.prior_reward_time_aligned = snapshot["env"]["reference"].get(
-                    "prior_reward_time_aligned", False)
-                env_cfg.control.reference_lookahead = snapshot["env"]["control"].get("reference_lookahead", False)
-                for key in ("torque_speed_envelope", "actuator_friction", "actuator_armature"):
-                    setattr(env_cfg.control, key, snapshot["env"]["control"].get(key, False))
-                env_cfg.rewards.air_height_swing_cap = snapshot["env"]["rewards"].get("air_height_swing_cap", False)
-                env_cfg.reference.speed_calibration = snapshot["env"]["reference"].get("speed_calibration")
-                if hasattr(train_cfg, "policy"):
-                    train_cfg.policy.noise_std_range = snapshot["train"]["policy"].get("noise_std_range", [1e-6, 1e6])
-                    train_cfg.policy.obs_normalization = snapshot["train"]["policy"].get("obs_normalization", False)
-                if legacy_rewards:
-                    # Old policies used one shared width for both tracking terms.
-                    env_cfg.rewards.tracking_ang_sigma = env_cfg.rewards.tracking_sigma
                 train_cfg.runner.experiment_name = name
             else:
                 raise ValueError("Checkpoint requires adjacent run_config.json")
@@ -245,7 +189,7 @@ class TaskRegistry:
             update_cfg_from_args(env_cfg, train_cfg, args)
         env_cfg.seed = train_cfg.seed
         prior = env_cfg.reference.checkpoint
-        source = None if args is None else (getattr(args, "checkpoint_path", None) or getattr(args, "warm_start", None))
+        source = None if args is None else getattr(args, "checkpoint_path", None)
         if source:
             bundled = Path(source).resolve().parent / "spectral_prior.pt"
             if bundled.is_file():
@@ -310,7 +254,6 @@ class TaskRegistry:
                         },
                         "reward_definition": "SPRINT Eq.14 torso bound uses raw commanded vx",
                         "contract": policy_contract(env),
-                        "warm_start_checkpoint": getattr(args, "warm_start", None),
                     },
                     indent=2,
                 )
@@ -319,20 +262,11 @@ class TaskRegistry:
         from legged_gym.runners.on_policy_runner import SprintRunner, sprint_runner_config
 
         runner = SprintRunner(env, sprint_runner_config(train_cfg), log_dir, device=device)
-        if getattr(args, "warm_start", None):
-            runner.warm_start(args.warm_start)
         if getattr(args, "resume", False) or getattr(args, "checkpoint_path", None):
             path = getattr(args, "checkpoint_path", None)
             if path is None:
                 raise ValueError("Resolve the resume checkpoint through get_cfgs before constructing the runner")
             runner.load(path, restore_env=not getattr(args, "play", False))
-            # Loading Adam restores its saved LR. An explicit CLI override must
-            # update both Adam and PPO's adaptive scheduler after that restore.
-            learning_rate = getattr(args, "learning_rate", None)
-            if learning_rate is not None:
-                runner.alg.learning_rate = learning_rate
-                for group in runner.alg.optimizer.param_groups:
-                    group["lr"] = learning_rate
         return runner, train_cfg
 
 

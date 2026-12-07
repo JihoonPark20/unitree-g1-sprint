@@ -28,8 +28,8 @@ def make_playback(args, *, evaluation=False):
         train_cfg.seed = args.seeds[0]
     else:
         cfg.commands.ranges = [list(r) for r in cfg.commands.limit_ranges]
-        if args.velocity:
-            cfg.commands.ranges = [[v, v] for v in args.velocity]
+        if args.speed is not None:
+            cfg.commands.ranges = [[args.speed, args.speed], [0.0, 0.0], [0.0, 0.0]]
             cfg.commands.standing_fraction = 0.0
     env, _ = task_registry.make_env(args.task, args, cfg)
     try:
@@ -51,7 +51,7 @@ def play(args):
         env.camera_distance = args.camera_distance
         env.camera_height = args.camera_height
         print(f"Checkpoint: {args.checkpoint_path}")
-        print(f"Camera: {args.camera}; commands [vx, vy, yaw rate]: {env.commands[0].tolist()}")
+        print(f"Camera: {args.camera}; forward speed command: {env.commands[0, 0]:.2f} m/s")
         if not args.headless:
             print("Camera: drag to orbit/pan, scroll to zoom; F centers on robot, R resets view.")
         obs = env.get_observations()

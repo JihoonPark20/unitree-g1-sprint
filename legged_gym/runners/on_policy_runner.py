@@ -2,11 +2,10 @@
 
 import io
 from contextlib import redirect_stdout
-from pathlib import Path
 
 import torch
 
-from legged_gym.utils.task_registry import ACTUATOR_CONTRACT_KEYS, LeggedOnPolicyRunner, policy_contract, runner_config
+from legged_gym.utils.task_registry import LeggedOnPolicyRunner, runner_config
 from legged_gym.utils.training_logger import TrainingLogger
 from spectral_prior import JOINT_NAMES
 from spectral_prior.data import sha256
@@ -64,44 +63,10 @@ class SprintRunner(LeggedOnPolicyRunner):
     def save(self, path, infos=None):
         metadata = dict(infos or {})
         metadata["sprint"] = self.sprint_contract()
-        if getattr(self, "warm_start_info", None) is not None:
-            metadata["warm_start"] = self.warm_start_info
         super().save(path, metadata)
-
-    def warm_start(self, path):
-        """Transfer an actor's mean policy under an identical control contract.
-
-        The new reward / curriculum, actuator model and speed calibration may differ. Value function, optimizer,
-        iteration counter and exploration parameters remain freshly initialized.
-        """
-        checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-        metadata = checkpoint.get("infos") or {}
-        saved, current = metadata.get("legged_gym", {}).get("contract") or {}, policy_contract(self.env)
-        bounds = ("clip_actions", "residual_limits_rad")
-
-        def policy(contract):
-            # A warm start may also change how commands map onto the prior's speed labels, and widen residual bounds.
-            ignored = (*ACTUATOR_CONTRACT_KEYS, "prior_speed_calibration", *bounds,
-                       "residual_limits_high_rad", "residual_schedule_mps")
-            return {k: v for k, v in contract.items() if k not in ignored}
-
-        # Widening only: every action the saved actor issues still maps to the same PD target.
-        widened = all(k not in saved or (k in current and bool(torch.all(
-            torch.as_tensor(current[k]) >= torch.as_tensor(saved[k])))) for k in bounds)
-        if metadata.get("sprint") != self.sprint_contract() or policy(saved) != policy(current) or not widened:
-            raise ValueError("Warm start requires matching robot, action bounds, observations, controller and spectral prior")
-        source = dict(checkpoint["actor_state_dict"])
-        for key, value in self.alg.actor.state_dict().items():
-            if key.startswith("distribution."):
-                source[key] = value.clone()
-        self.alg.actor.load_state_dict(source, strict=True)
-        self.alg.actor.reset()
-        self.warm_start_info = {"checkpoint": str(Path(path).resolve()), "sha256": sha256(path), "transfer": "actor_mean_only"}
 
     def load(self, path, *args, **kwargs):
         checkpoint = torch.load(path, map_location="cpu", weights_only=False)
         if (checkpoint.get("infos") or {}).get("sprint") != self.sprint_contract():
             raise ValueError("Checkpoint spectral prior or SPRINT control contract mismatch")
-        infos = super().load(path, *args, **kwargs)
-        self.warm_start_info = (checkpoint.get("infos") or {}).get("warm_start")
-        return infos
+        return super().load(path, *args, **kwargs)

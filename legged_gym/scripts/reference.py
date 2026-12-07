@@ -97,20 +97,18 @@ class ReferencePlayback:
             q = self.target(source, clip, speed, hold_wrists)
             if mode == "pd":
                 if self._physics_steps % self.cfg.control.decimation == 0:
-                    velocity = np.zeros_like(q)
-                    if getattr(self.cfg.control, "reference_velocity", False):
-                        dt = self.model.opt.timestep
-                        if source == "prior":
-                            _, dq, _ = self.reference.evaluate_with_velocity([speed], dt)
-                            velocity = dq[0] * rate
-                        else:
-                            before = self.target(source, clip, speed, hold_wrists, at=self.time - 0.5 * dt * rate)
-                            after = self.target(source, clip, speed, hold_wrists, at=self.time + 0.5 * dt * rate)
-                            velocity = (after - before) / dt
-                        if hold_wrists:
-                            velocity[self.wrists] = 0
-                        velocity[((q <= self.limits[:, 0]) & (velocity < 0))
-                                 | ((q >= self.limits[:, 1]) & (velocity > 0))] = 0
+                    dt = self.model.opt.timestep
+                    if source == "prior":
+                        _, dq, _ = self.reference.evaluate_with_velocity([speed], dt)
+                        velocity = dq[0] * rate
+                    else:
+                        before = self.target(source, clip, speed, hold_wrists, at=self.time - 0.5 * dt * rate)
+                        after = self.target(source, clip, speed, hold_wrists, at=self.time + 0.5 * dt * rate)
+                        velocity = (after - before) / dt
+                    if hold_wrists:
+                        velocity[self.wrists] = 0
+                    velocity[((q <= self.limits[:, 0]) & (velocity < 0))
+                             | ((q >= self.limits[:, 1]) & (velocity > 0))] = 0
                     self._pd_target[:] = np.clip(q, self.limits[:, 0], self.limits[:, 1])
                     self._pd_velocity[:] = velocity
                 torque = (self.kp * (self._pd_target - self.data.qpos[self.qids])

@@ -34,7 +34,7 @@ sprint-train --resume --max_iterations 1000
 sprint-reference
 
 # 학습한 정책 재생
-sprint-play --checkpoint_path "<model>.pt" --velocity 3 0 0
+sprint-play --checkpoint_path "<model>.pt" --speed 3
 
 # 평가
 spectral-prior evaluate

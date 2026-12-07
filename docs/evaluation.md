@@ -50,6 +50,5 @@ For each joint the tool reports the actuator, `x1`, `x2`, speed percentiles, the
 time above `x1` and `x2`, applied torque outside the envelope and requested
 torque beyond it. It scores against the envelope recorded in the report
 (`protocol.torque_speed_envelope`), or the configured one when the run had it
-off. `--envelope-velocity-scale` and `--envelope-torque-scale` re-score the same
-trajectories under a scaled envelope. With friction on, applied torque can sit
+off. With friction on, applied torque can sit
 slightly outside the envelope because friction is subtracted after clipping.
