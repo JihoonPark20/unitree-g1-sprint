@@ -1,7 +1,6 @@
 """Configuration, CLI and device helpers for the MuJoCo training path."""
 
 import argparse
-import json
 import math
 import random
 from pathlib import Path
@@ -108,47 +107,22 @@ def get_args(argv=None, *, mode="train"):
     parser.add_argument("--checkpoint_path", "--checkpoint-path", metavar="<model>.pt", help="Path to the policy model")
     parser.add_argument("--load_run", default="-1")
     parser.add_argument("--checkpoint", type=int, default=-1)
-    parser.add_argument("--experiment_name")
     parser.add_argument("--torque-speed-envelope", choices=("on", "off"),
                         help="Clip PD torque to the Unitree actuator torque-speed envelope (default: checkpoint or config)")
     parser.add_argument("--actuator-friction", choices=("on", "off"),
                         help="Subtract Unitree actuator static and viscous friction from PD torque")
     parser.add_argument("--actuator-armature", choices=("on", "off"),
                         help="Use each actuator's reflected inertia as joint armature")
-    parser.add_argument("--envelope-velocity-scale", type=float, metavar="S", help="Multiply every actuator x1, x2 by S")
-    parser.add_argument("--envelope-torque-scale", type=float, metavar="S", help="Multiply every actuator y1, y2 by S")
     parser.add_argument("--headless", action="store_true", help="Disable the viewer (Viser during training)")
     if mode == "train":
         parser.add_argument("--max_iterations", "--max-iterations", type=int)
-        parser.add_argument("--max_grad_norm", type=float)
-        parser.add_argument("--desired_kl", type=float)
-        parser.add_argument("--learning_rate", type=float)
-        parser.add_argument("--torso_roll_scale", "--torso-roll-scale", type=float,
-                            help="Optional lateral posture penalty: nonpositive reward scale (default: 0)")
-        parser.add_argument("--initial-command-range", nargs=2, type=float, metavar=("LO", "HI"),
-                            help="Forward-speed range the command curriculum starts with (m/s)")
-        parser.add_argument("--curriculum-focus", nargs=3, type=float, metavar=("LO", "HI", "FRACTION"),
-                            help="Also sample this fraction of commands uniformly in [LO, HI] m/s once those cells are active (FRACTION 0: off)")
-        parser.add_argument("--curriculum-cycle-average", action="store_true", default=None,
-                            help="Score curriculum speed tracking on each gait cycle's mean speed (not in RLvRL; off by default)")
-        parser.add_argument("--residual-limits", type=json.loads, metavar="JSON",
-                            help='Per-joint residual bounds in rad, regex -> value, later entries win, e.g. '
-                                 '\'{".*": 0.5, ".*_knee_joint": 0.8}\'; replaces the configured/snapshot bounds')
-        parser.add_argument("--residual-limits-high", type=json.loads, metavar="JSON",
-                            help="Residual bounds reached at the top of --residual-schedule (same format as --residual-limits)")
-        parser.add_argument("--residual-schedule", nargs=2, type=float, metavar=("V0", "V1"),
-                            help="Filtered command speeds (m/s) over which bounds rise from --residual-limits to --residual-limits-high")
-        parser.add_argument("--prior-sigma", type=float, help="Override rewards.prior_sigma")
-        parser.add_argument("--run_name")
         parser.add_argument("--log_interval", "--log-interval", type=int, default=1,
                             help="Terminal progress interval in iterations (default: 1); TensorBoard logs every iteration")
         parser.add_argument("--log-dir", help="Exact new run directory")
         parser.add_argument("--resume", action="store_true")
-        parser.add_argument("--warm_start", "--warm-start", metavar="<model>.pt",
-                            help="Initialize actor weights in a new run; reset critic, optimizer, exploration and curriculum")
     elif mode == "play":
         parser.add_argument("--steps", type=int, default=1000)
-        parser.add_argument("--velocity", type=float, nargs=3, metavar=("VX", "VY", "WZ"))
+        parser.add_argument("--speed", type=float, metavar="VX", help="Constant forward speed command in m/s [0, 6]")
         parser.add_argument("--camera", choices=["follow", "fixed"], default="follow")
         parser.add_argument("--camera-azimuth", type=float, default=135.0, help="Initial orbit angle in degrees")
         parser.add_argument("--camera-elevation", type=float, default=-20.0, help="Initial MuJoCo elevation in degrees")
@@ -160,18 +134,10 @@ def get_args(argv=None, *, mode="train"):
         parser.add_argument("--warmup-seconds", type=float, help="Default: max command / acceleration limit + 2 s")
         parser.add_argument("--seeds", nargs="+", type=int, default=[42, 43, 44])
         parser.add_argument("--save-trajectories", action="store_true", help="Save aligned samples next to the JSON")
-        parser.add_argument("--failure-window", type=float, default=0.0,
-                            help="Save the last N seconds before first failure (0 disables)")
         parser.add_argument("--output", default="outputs/policy_evaluation.json")
     else:
         raise ValueError(f"Unknown mode: {mode}")
     args = parser.parse_args(argv)
-    for key in ("envelope_velocity_scale", "envelope_torque_scale"):
-        scale = getattr(args, key, None)
-        if scale is not None and not (math.isfinite(scale) and scale > 0):
-            parser.error(f"--{key.replace('_', '-')} must be finite and positive")
-    if getattr(args, "warm_start", None) and (getattr(args, "resume", False) or args.checkpoint_path):
-        parser.error("--warm_start starts a new run and cannot be combined with --resume or --checkpoint_path")
     args.play = mode != "train"
     if args.play:
         args.resume = True
@@ -181,13 +147,6 @@ def get_args(argv=None, *, mode="train"):
         value = getattr(args, name, None)
         if value is not None and value <= 0:
             parser.error(f"{name} must be positive")
-    for name in ("max_grad_norm", "desired_kl", "learning_rate"):
-        value = getattr(args, name, None)
-        if value is not None and (not math.isfinite(value) or value <= 0):
-            parser.error(f"{name} must be finite and positive")
-    roll_scale = getattr(args, "torso_roll_scale", None)
-    if roll_scale is not None and (not math.isfinite(roll_scale) or roll_scale > 0):
-        parser.error("torso_roll_scale must be finite and nonpositive")
     if args.num_threads is not None and args.num_threads < 0:
         parser.error("num_threads must be nonnegative")
     if mode == "play" and (
@@ -198,17 +157,8 @@ def get_args(argv=None, *, mode="train"):
         or not -89 <= args.camera_elevation <= 89
     ):
         parser.error("Camera values must be finite, distance positive, and elevation within [-89, 89]")
-    if (
-        mode == "play"
-        and args.velocity
-        and not (
-            all(math.isfinite(v) for v in args.velocity)
-            and 0 <= args.velocity[0] <= 6
-            and args.velocity[1] == 0
-            and abs(args.velocity[2]) <= 0.7
-        )
-    ):
-        parser.error("Velocity requires VX in [0,6], VY=0, WZ in [-0.7,0.7]")
+    if mode == "play" and args.speed is not None and not 0 <= args.speed <= 6:
+        parser.error("--speed must be within [0, 6] m/s")
     if mode == "evaluate" and (
         not math.isfinite(args.seconds)
         or args.seconds <= 0
@@ -238,40 +188,11 @@ def update_cfg_from_args(env_cfg, train_cfg, args):
             env_cfg.env.num_envs = args.num_envs
         if getattr(args, "num_threads", None) is not None:
             env_cfg.sim.nthread = args.num_threads
-        if getattr(args, "torso_roll_scale", None) is not None:
-            env_cfg.rewards.scales = {**env_cfg.rewards.scales, "torso_roll": args.torso_roll_scale}
-        if getattr(args, "curriculum_focus", None) is not None:
-            lo, hi, fraction = args.curriculum_focus
-            # FRACTION 0 turns a focus inherited from the resumed snapshot off.
-            env_cfg.commands.curriculum_focus = {"range": [lo, hi], "fraction": fraction} if fraction > 0 else None
-        if getattr(args, "residual_limits", None) is not None:
-            env_cfg.control.residual_limits = args.residual_limits
-            # clip_actions is a second, uniform bound; keep it from silently capping the wider residuals.
-            widest = max(args.residual_limits.values()) / env_cfg.control.action_scale
-            env_cfg.control.clip_actions = max(env_cfg.control.clip_actions, widest)
-        if getattr(args, "curriculum_cycle_average", None):
-            env_cfg.commands.curriculum_cycle_average = True
-        if getattr(args, "residual_limits_high", None) is not None:
-            env_cfg.control.residual_limits_high = args.residual_limits_high
-            env_cfg.control.residual_schedule = list(args.residual_schedule or [])
-            widest = max(args.residual_limits_high.values()) / env_cfg.control.action_scale
-            env_cfg.control.clip_actions = max(env_cfg.control.clip_actions, widest)
-        if getattr(args, "prior_sigma", None) is not None:
-            env_cfg.rewards.prior_sigma = args.prior_sigma
-        if getattr(args, "initial_command_range", None) is not None:
-            env_cfg.commands.ranges = [list(args.initial_command_range), *env_cfg.commands.ranges[1:]]
         for key in ("torque_speed_envelope", "actuator_friction", "actuator_armature"):
             if getattr(args, key, None) is not None:
                 setattr(env_cfg.control, key, getattr(args, key) == "on")
-        for key in ("envelope_velocity_scale", "envelope_torque_scale"):
-            if getattr(args, key, None) is not None:
-                setattr(env_cfg.control, key, getattr(args, key))
     if train_cfg is not None:
-        for key in ("max_grad_norm", "desired_kl", "learning_rate"):
-            value = getattr(args, key, None)
-            if value is not None:
-                setattr(train_cfg.algorithm, key, value)
-        for key in ("max_iterations", "experiment_name", "run_name", "log_interval"):
+        for key in ("max_iterations", "log_interval"):
             value = getattr(args, key, None)
             if value is not None:
                 setattr(train_cfg.runner, key, value)

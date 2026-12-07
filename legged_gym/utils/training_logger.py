@@ -119,10 +119,9 @@ class TrainingLogger(Logger):
             row("Mean reward", f"{reward:.2f}")
             row("Mean episode length", f"{length:.2f}")
         row("Mean action std", f"{action_std.mean().item():.2f}")
-        # Baseline rewards use the standard episode log; optional roll shaping
-        # and detailed diagnostics remain in TensorBoard.
+        # Rewards and curriculum progress on the console; detailed diagnostics remain in TensorBoard.
         for key, value in metrics.items():
-            if (key.startswith("Reward/") and key != "Reward/torso_roll") or key in (
+            if key.startswith("Reward/") or key in (
                     "Curriculum/max_command_x", "Curriculum/mastered_command", "Curriculum/frontier_success_rate"):
                 row(key, f"{value:.4f}")
         lines.append("-" * width)

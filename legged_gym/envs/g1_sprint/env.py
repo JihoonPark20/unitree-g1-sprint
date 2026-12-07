@@ -7,40 +7,23 @@ import numpy as np
 import torch
 
 from legged_gym.envs.base.legged_robot import SprintRobot, rotate_inverse
-from legged_gym.envs.curriculums import GridAdaptiveCurriculum
-from legged_gym.envs.g1_sprint.calibration import kinematic_speed_calibration
+from legged_gym.envs.curriculums import SpeedCurriculum
 from legged_gym.envs.g1_sprint.envelope import actuator_table, envelope_bounds, friction
-from legged_gym.sim.mujoco_batch import joint_parameters, load_model
+from legged_gym.sim.mujoco_batch import joint_parameters
 from spectral_prior.reference import ReferenceGenerator
 
 
 class SprintEnv(SprintRobot):
     def __init__(self, cfg, **kwargs):
-        roll_scale = cfg.rewards.scales.get("torso_roll", 0.0)
-        roll_deadzone = getattr(cfg.rewards, "torso_roll_deadzone", 0.1)
-        if not np.isfinite([roll_scale, roll_deadzone]).all() or roll_scale > 0 or not 0 <= roll_deadzone < 1:
-            raise ValueError("torso_roll requires a nonpositive scale and a projected-gravity dead zone in [0, 1)")
         if (
             not np.isfinite([cfg.control.action_scale, cfg.control.clip_actions]).all()
             or cfg.control.action_scale <= 0 or cfg.control.clip_actions <= 0
         ):
             raise ValueError("Action scale and action clip must be finite and positive")
-        bounds = getattr(cfg.control, "residual_limits", None)
-        self.residual_limits = None if bounds is None else joint_parameters(cfg.asset.action_joint_names, bounds)
-        if self.residual_limits is not None and np.any(self.residual_limits <= 0):
+        self.residual_limits = joint_parameters(cfg.asset.action_joint_names, cfg.control.residual_limits)
+        if np.any(self.residual_limits <= 0):
             raise ValueError("Residual joint limits must be positive radians")
-        high = getattr(cfg.control, "residual_limits_high", None)
-        self.residual_limits_high = None if high is None else joint_parameters(cfg.asset.action_joint_names, high)
-        self.residual_schedule = getattr(cfg.control, "residual_schedule", None)
-        if self.residual_limits_high is not None and (
-            self.residual_limits is None or np.any(self.residual_limits_high < self.residual_limits)
-            or self.residual_schedule is None or not 0 <= self.residual_schedule[0] < self.residual_schedule[1]
-            or np.any(self.residual_limits_high / cfg.control.action_scale > cfg.control.clip_actions + 1e-9)
-        ):
-            raise ValueError("residual_limits_high needs residual_limits <= high <= action_scale*clip_actions "
-                             "and a schedule [v0, v1] with 0 <= v0 < v1")
-        self._terminate_on_feet_crossing = getattr(cfg.termination, "terminate_on_feet_crossing", False)
-        if self._terminate_on_feet_crossing and (
+        if (
             not np.isfinite([cfg.termination.feet_crossing_margin, cfg.termination.feet_crossing_duration_s]).all()
             or cfg.termination.feet_crossing_margin < 0 or cfg.termination.feet_crossing_duration_s <= 0
         ):
@@ -62,14 +45,6 @@ class SprintEnv(SprintRobot):
         self.reference = ReferenceGenerator(
             cfg.reference.checkpoint, cfg.asset.joint_names, default, cfg.env.num_envs, cfg.reference.blend_speed
         )
-        calibration = getattr(cfg.reference, "speed_calibration", None)
-        if calibration == "g1_kinematic":
-            self.reference.speed_calibration = kinematic_speed_calibration(
-                load_model(cfg), cfg.asset.joint_names, default, self.reference, cfg.asset.feet,
-                1.0 - cfg.rewards.swing_duty,
-            )
-        elif calibration is not None:
-            raise ValueError(f"Unknown reference.speed_calibration: {calibration}")
         self.q_ref = np.tile(default, (cfg.env.num_envs, 1))
         self.dq_ref = np.zeros_like(self.q_ref)
         self.q_ref_aligned = self.q_ref.copy()
@@ -79,19 +54,17 @@ class SprintEnv(SprintRobot):
         self.target_velocity = np.zeros_like(self.q_ref)
         self._latency = np.zeros(cfg.env.num_envs, dtype=int)
         self._lookahead_s = 0.0
-        self._pd_target = self.q_ref.copy()
         self._targets = np.tile(self.q_ref, (cfg.control.max_latency_steps + 1, 1, 1))
         self._target_velocities = np.zeros_like(self._targets)
         self.command_curriculum = None
         if cfg.commands.curriculum:
-            if cfg.commands.curriculum_kind != "rlvrl_grid":
-                raise ValueError("SPRINT training requires the rlvrl_grid command curriculum")
-            self.command_curriculum = GridAdaptiveCurriculum(
-                np.asarray(cfg.commands.limit_ranges)[[0, 2]], cfg.commands.curriculum_bin_widths,
-                np.asarray(cfg.commands.ranges)[[0, 2]], cfg.commands.curriculum_thresholds,
-                cfg.commands.curriculum_increment, cfg.commands.curriculum_local_range,
-                progress=getattr(cfg.commands, "curriculum_progress", None),
-                focus=getattr(cfg.commands, "curriculum_focus", None),
+            c = cfg.commands
+            if np.any(np.asarray(c.limit_ranges)[1:] != 0) or np.any(np.asarray(c.ranges)[1:] != 0):
+                raise ValueError("The curriculum trains forward speed only; lateral and yaw ranges must be zero")
+            self.command_curriculum = SpeedCurriculum(
+                c.limit_ranges[0], c.curriculum_bin_width, c.ranges[0], c.curriculum_threshold,
+                c.curriculum_increment, c.curriculum_neighbor_range, c.curriculum_min_command,
+                c.curriculum_min_speed_ratio,
             )
             if (
                 not np.isfinite([cfg.commands.acceleration_limit, cfg.commands.curriculum_min_settled_s,
@@ -102,38 +75,31 @@ class SprintEnv(SprintRobot):
             ):
                 raise ValueError("Curriculum needs positive acceleration and a valid settled measurement window")
         self._command_bins = np.full(cfg.env.num_envs, -1, dtype=int)
-        self._command_score_sums = np.zeros((cfg.env.num_envs, 2))
-        self._command_motion_sums = np.zeros((cfg.env.num_envs, 3))
+        self._command_score_sums = np.zeros(cfg.env.num_envs)
+        self._command_forward_sums = np.zeros(cfg.env.num_envs)
         self._command_settled_steps = np.zeros(cfg.env.num_envs, dtype=int)
-        # Cycle-averaged linear score: open-cycle speed error / steps, and steps of the segment's completed cycles.
+        # Cycle-averaged score: open-cycle speed error / steps, and steps of the segment's completed cycles.
         self._cycle_error_sums = np.zeros(cfg.env.num_envs)
         self._cycle_steps = np.zeros(cfg.env.num_envs, dtype=int)
         self._command_cycle_steps = np.zeros(cfg.env.num_envs, dtype=int)
         self.record_evaluation = False
-        self.record_failure_trace = False
         self._envelope = self._friction = None
         super().__init__(cfg, **kwargs)
         self._foot_quat = self.sim.batch.bind("xquat")
         control = cfg.control
-        if getattr(control, "torque_speed_envelope", False) or getattr(control, "actuator_friction", False):
+        if control.torque_speed_envelope or control.actuator_friction:
             table = actuator_table(self.dof_names, control.joint_actuators, control.actuator_models)
             self.actuator_models = table["model"]
             if control.torque_speed_envelope:
-                v, t = control.envelope_velocity_scale, control.envelope_torque_scale
-                if not (np.isfinite([v, t]).all() and v > 0 and t > 0):
-                    raise ValueError("Envelope scales must be finite and positive")
-                self._envelope = (table["y1"] * t, table["y2"] * t, table["x1"] * v, table["x2"] * v)
-            if getattr(control, "actuator_friction", False):
+                self._envelope = (table["y1"], table["y2"], table["x1"], table["x2"])
+            if control.actuator_friction:
                 self._friction = (table["fs"], table["fd"])
 
     def _update_reference(self):
-        if getattr(self.cfg.control, "reference_velocity", False):
-            self.q_ref[:], self.dq_ref[:], self.frequency[:] = self.reference.evaluate_with_velocity(
-                self.filtered_speed, self.cfg.sim.dt,
-            )
-        else:
-            self.q_ref[:], self.frequency[:] = self.reference.evaluate(self.filtered_speed)
-            self.dq_ref.fill(0)
+        # PD tracks the reference phase velocity; residual actions remain position offsets.
+        self.q_ref[:], self.dq_ref[:], self.frequency[:] = self.reference.evaluate_with_velocity(
+            self.filtered_speed, self.cfg.sim.dt,
+        )
 
     def reset_idx(self, ids):
         super().reset_idx(ids)
@@ -153,28 +119,25 @@ class SprintEnv(SprintRobot):
 
     def check_termination(self):
         super().check_termination()
-        if self._terminate_on_feet_crossing:
-            crossed = self._signed_foot_separation() < -self.cfg.termination.feet_crossing_margin
-            self._feet_crossing_steps[:] = np.where(crossed, self._feet_crossing_steps + 1, 0)
-            self._command_crossed |= crossed
-            self.feet_crossing_buf[:] = (
-                self._feet_crossing_steps * self.dt + 1e-12 >= self.cfg.termination.feet_crossing_duration_s
-            )
-            self.terminated_buf |= self.feet_crossing_buf
-            # Crossing is a true failure even when it coincides with a timeout.
-            self.time_out_buf &= ~self.terminated_buf
-            self.reset_buf = self.terminated_buf | self.time_out_buf
+        crossed = self._signed_foot_separation() < -self.cfg.termination.feet_crossing_margin
+        self._feet_crossing_steps[:] = np.where(crossed, self._feet_crossing_steps + 1, 0)
+        self._command_crossed |= crossed
+        self.feet_crossing_buf[:] = (
+            self._feet_crossing_steps * self.dt + 1e-12 >= self.cfg.termination.feet_crossing_duration_s
+        )
+        self.terminated_buf |= self.feet_crossing_buf
+        # Crossing is a true failure even when it coincides with a timeout.
+        self.time_out_buf &= ~self.terminated_buf
+        self.reset_buf = self.terminated_buf | self.time_out_buf
 
     def _compute_torques(self, actions):
         # Target is held over decimation; PD feedback is recomputed at 200 Hz.
         pos = self.sim.qpos[:, self.sim.qpos_ids]
         vel = self.sim.qvel[:, self.sim.qvel_ids]
-        target = self.target_position
-        if getattr(self.cfg.control, "reference_lookahead", False):
-            # Move the held target along the reference so the P and D terms agree within the control interval.
-            limits = self.sim.model.jnt_range[self.sim.joint_ids]
-            target = np.clip(target + self.target_velocity * self._lookahead_s, limits[:, 0], limits[:, 1])
-        self._pd_target = target
+        # Move the held target along the reference velocity, so the P and D terms agree within the control
+        # interval and a zero residual tracks q_ref(t+dt) instead of lagging it.
+        limits = self.sim.model.jnt_range[self.sim.joint_ids]
+        target = np.clip(self.target_position + self.target_velocity * self._lookahead_s, limits[:, 0], limits[:, 1])
         torque = self.p_gains * (target - pos) + self.d_gains * (self.target_velocity - vel)
         self._requested_torque = torque
         lo, hi = -self.torque_limits, self.torque_limits
@@ -188,14 +151,6 @@ class SprintEnv(SprintRobot):
             torque = torque - friction(*self._friction, vel)
         return torque
 
-    def _current_residual_limits(self):
-        """Per-joint bounds, or per-env bounds rising with the filtered command under a speed schedule."""
-        if self.residual_limits_high is None:
-            return self.residual_limits
-        v0, v1 = self.residual_schedule
-        w = np.clip((np.abs(self.filtered_speed) - v0) / (v1 - v0), 0, 1)[:, None]
-        return self.residual_limits + w * (self.residual_limits_high - self.residual_limits)
-
     def step(self, actions):
         if self._closed:
             raise RuntimeError("Environment is closed")
@@ -205,17 +160,13 @@ class SprintEnv(SprintRobot):
         if actions.shape != self.actions.shape or not np.isfinite(actions).all():
             raise ValueError(f"Expected finite residual actions of shape {self.actions.shape}")
         self.actions[:] = np.clip(actions, -self.cfg.control.clip_actions, self.cfg.control.clip_actions)
-        residual_limits = self._current_residual_limits()
-        if residual_limits is not None:
-            action_limits = residual_limits / self.cfg.control.action_scale
-            self.actions[:] = np.clip(self.actions, -action_limits, action_limits)
+        action_limits = self.residual_limits / self.cfg.control.action_scale
+        self.actions[:] = np.clip(self.actions, -action_limits, action_limits)
         # Previous-action observations describe the bounded residual actually
         # requested from PD, while PPO retains its original sampled actions.
         residual = self.cfg.control.action_scale * self.actions
         clipped = np.abs(actions - self.actions) > 1e-7
-        bound = self.cfg.control.action_scale * self.cfg.control.clip_actions
-        if residual_limits is not None:
-            bound = np.minimum(bound, residual_limits)
+        bound = np.minimum(self.cfg.control.action_scale * self.cfg.control.clip_actions, self.residual_limits)
         self._joint_residual_sums[:, 0] += np.square(residual)
         self._joint_residual_sums[:, 1] += np.abs(residual) >= 0.99 * bound
         self._joint_residual_sums[:, 2] += clipped
@@ -240,9 +191,6 @@ class SprintEnv(SprintRobot):
         self._push_robots()
         self._first_contact.fill(False)
         self._touchdown_air_time.fill(0)
-        if self.record_failure_trace:
-            step_saturation = np.zeros_like(self.torques)
-            step_torque_peak = np.zeros_like(self.torques)
         if self.record_evaluation:
             substeps = {key: np.empty((self.cfg.control.decimation, *self.torques.shape))
                         for key in ("applied_torque", "requested_torque", "joint_velocity")}
@@ -253,12 +201,6 @@ class SprintEnv(SprintRobot):
                 substeps["applied_torque"][substep] = self.torques
                 substeps["requested_torque"][substep] = self._requested_torque
                 substeps["joint_velocity"][substep] = self.sim.qvel[:, self.sim.qvel_ids]
-            if self.record_failure_trace:
-                p_torque = self.p_gains * (self._pd_target - self.sim.qpos[:, self.sim.qpos_ids])
-                d_torque = self.d_gains * (self.target_velocity - self.sim.qvel[:, self.sim.qvel_ids])
-                requested_torque = p_torque + d_torque
-                step_saturation += self._saturated / self.cfg.control.decimation
-                np.maximum(step_torque_peak, np.abs(self.torques), out=step_torque_peak)
             self._torque_saturation_sums += self._saturated / self.cfg.control.decimation
             self.sim.step(self.torques, observe=substep == self.cfg.control.decimation - 1)
             self._update_contacts()
@@ -302,42 +244,6 @@ class SprintEnv(SprintRobot):
                 "forward_velocity": (np.cos(yaw) * self.sim.qvel[:, 0] + np.sin(yaw) * self.sim.qvel[:, 1]).copy(),
                 **substeps,
             }
-            if self.record_failure_trace:
-                gravity = self.projected_gravity
-                tilt = np.arccos(np.clip(-gravity[:, 2], -1, 1))
-                extras["evaluation"]["failure_trace"] = {
-                    "roll_rad": np.arctan2(-gravity[:, 1], -gravity[:, 2]),
-                    "pitch_rad": np.arcsin(np.clip(gravity[:, 0], -1, 1)),
-                    "tilt_rad": tilt,
-                    "angular_velocity": self.base_ang_vel.copy(),
-                    "base_height_m": self.base_height.copy(),
-                    "feet_contact": self._feet_contact.copy(),
-                    "feet_height_m": self.feet_pos[:, :, 2].copy(),
-                    "signed_foot_separation_m": self._signed_foot_separation().copy(),
-                    "phase": self.reference.phase.numpy().copy(),
-                    "frequency_hz": self.frequency.copy(),
-                    "forward_velocity": extras["evaluation"]["forward_velocity"].copy(),
-                    "issued_residual_rad": residual.copy(),
-                    "joint_pos_rad": self.dof_pos[:, self.action_dof_indices].copy(),
-                    "pd_target_rad": self.target_position[:, self.action_dof_indices].copy(),
-                    "joint_velocity_rad_s": self.dof_vel[:, self.action_dof_indices].copy(),
-                    "pd_target_velocity_rad_s": self.target_velocity[:, self.action_dof_indices].copy(),
-                    "torque_last_substep_Nm": self.torques[:, self.action_dof_indices].copy(),
-                    "requested_torque_last_substep_Nm": requested_torque[:, self.action_dof_indices].copy(),
-                    "p_torque_last_substep_Nm": p_torque[:, self.action_dof_indices].copy(),
-                    "d_torque_last_substep_Nm": d_torque[:, self.action_dof_indices].copy(),
-                    "torque_peak_abs_Nm": step_torque_peak[:, self.action_dof_indices].copy(),
-                    "torque_saturation_fraction": step_saturation[:, self.action_dof_indices].copy(),
-                    "foot_contact_force_norm_N": np.linalg.norm(self.contact_forces[:, self.feet_indices], axis=-1),
-                    "feet_position_world_m": self.feet_pos.copy(),
-                    "pelvis_position_world_m": self.base_pos.copy(),
-                    "failure_flags": np.column_stack((
-                        tilt > self.cfg.termination.max_tilt,
-                        self.base_height < self.cfg.termination.min_height,
-                        (self._contact_peak[:, self._root_contact_index] > self.cfg.rewards.contact_threshold)
-                        & bool(self.cfg.termination.base_contact), self.feet_crossing_buf,
-                    )),
-                }
         ids = np.flatnonzero(self.reset_buf)
         if ids.size:
             extras["terminal_observations"] = self.obs_buf[torch.from_numpy(ids)].clone()
@@ -400,25 +306,28 @@ class SprintEnv(SprintRobot):
     def _resample_commands(self, ids):
         if not len(ids):
             return
+        self._clear_segments(ids)
+        if self.command_curriculum is None or not self.cfg.commands.curriculum:
+            # Playback/evaluation use exact externally requested commands.
+            return super()._resample_commands(ids)
+        sampled, bins = self.command_curriculum.sample(self.rng, len(ids))
+        self.commands[ids] = 0
+        self.commands[ids, 0] = sampled
+        self._command_bins[ids] = bins
+        standing = ids[self.rng.random(len(ids)) < self.cfg.commands.standing_fraction]
+        self.commands[standing] = 0
+        self._command_bins[standing] = -1  # Standing never unlocks walking bins.
+        self.command_ranges[0] = self.command_curriculum.active_range
+
+    def _clear_segments(self, ids):
         self._command_score_sums[ids] = 0
-        self._command_motion_sums[ids] = 0
+        self._command_forward_sums[ids] = 0
         self._command_settled_steps[ids] = 0
         self._cycle_error_sums[ids] = 0
         self._cycle_steps[ids] = 0
         self._command_cycle_steps[ids] = 0
         self._command_bins[ids] = -1
         self._command_crossed[ids] = False
-        if self.command_curriculum is None or not self.cfg.commands.curriculum:
-            # Playback/evaluation use exact externally requested commands.
-            return super()._resample_commands(ids)
-        sampled, bins = self.command_curriculum.sample(self.rng, len(ids))
-        self.commands[ids] = 0
-        self.commands[np.ix_(ids, [0, 2])] = sampled
-        self._command_bins[ids] = bins
-        standing = ids[self.rng.random(len(ids)) < self.cfg.commands.standing_fraction]
-        self.commands[standing] = 0
-        self._command_bins[standing] = -1  # Standing never unlocks walking bins.
-        self.command_ranges[[0, 2]] = self.command_curriculum.active_ranges
 
     def _record_command_scores(self):
         if self.command_curriculum is None or not self.cfg.commands.curriculum:
@@ -427,51 +336,39 @@ class SprintEnv(SprintRobot):
             np.abs(self.filtered_speed - self.commands[:, 0]) <= self.cfg.commands.curriculum_settle_tolerance
         )
         self._command_settled_steps[settled] += 1
-        # Unweighted kernels avoid coupling success thresholds to reward tuning.
-        if getattr(self.cfg.commands, "curriculum_cycle_average", False):
-            self._cycle_error_sums[settled] += (self.filtered_speed - self._forward_velocity())[settled]
-            self._cycle_steps[settled] += 1
-            self._cycle_error_sums[~settled] = 0  # A scored cycle must be settled throughout.
-            self._cycle_steps[~settled] = 0
-            # The phase wraps on this step's advance: credit the cycle-mean kernel to each of its steps.
-            wraps = self.reference.phase.numpy() + self.reference.frequency(self.filtered_speed).numpy() * self.dt >= 1
-            done = settled & wraps
-            steps = self._cycle_steps[done]
-            mean_error = self._cycle_error_sums[done] / steps
-            self._command_score_sums[done, 0] += steps * np.exp(-np.square(mean_error) / self.cfg.rewards.tracking_sigma)
-            self._command_cycle_steps[done] += steps
-            self._cycle_error_sums[done] = 0
-            self._cycle_steps[done] = 0
-        else:
-            self._command_score_sums[settled, 0] += self._reward_tracking_lin_vel()[settled]
-        self._command_score_sums[settled, 1] += self._reward_tracking_ang_vel()[settled]
-        forward = self._forward_velocity()[settled]
-        self._command_motion_sums[settled, 0] += forward
-        self._command_motion_sums[settled, 1] += np.abs(self.commands[settled, 0] - forward)
-        self._command_motion_sums[settled, 2] += np.abs(self.commands[settled, 2] - self.base_ang_vel[settled, 2])
+        forward = self._forward_velocity()
+        self._command_forward_sums[settled] += forward[settled]
+        # Score each gait cycle's mean speed error: the intra-stride surge grows with speed and would cap a
+        # per-step kernel below the threshold at high speed even with zero mean error. Unweighted kernel,
+        # so the success threshold is independent of reward weights.
+        self._cycle_error_sums[settled] += (self.filtered_speed - forward)[settled]
+        self._cycle_steps[settled] += 1
+        self._cycle_error_sums[~settled] = 0  # A scored cycle must be settled throughout.
+        self._cycle_steps[~settled] = 0
+        # The phase wraps on this step's advance: credit the cycle-mean kernel to each of its steps.
+        wraps = self.reference.phase.numpy() + self.reference.frequency(self.filtered_speed).numpy() * self.dt >= 1
+        done = settled & wraps
+        steps = self._cycle_steps[done]
+        mean_error = self._cycle_error_sums[done] / steps
+        self._command_score_sums[done] += steps * np.exp(-np.square(mean_error) / self.cfg.rewards.tracking_sigma)
+        self._command_cycle_steps[done] += steps
+        self._cycle_error_sums[done] = 0
+        self._cycle_steps[done] = 0
 
     def _finish_command_segments(self, ids):
         if not len(ids) or self.command_curriculum is None or not self.cfg.commands.curriculum:
             return
         counts = self._command_settled_steps[ids]
-        # Cycle mode: the linear score covers completed cycles only (none -> 0, cannot promote).
-        linear_counts = self._command_cycle_steps[ids] if getattr(self.cfg.commands, "curriculum_cycle_average", False) else counts
-        scores = self._command_score_sums[ids] / np.maximum(np.column_stack((linear_counts, counts)), 1)
+        # The score covers completed cycles only (none -> 0, cannot promote).
+        scores = self._command_score_sums[ids] / np.maximum(self._command_cycle_steps[ids], 1)
         eligible = (counts * self.dt + 1e-12 >= self.cfg.commands.curriculum_min_settled_s) & ~self.terminated_buf[ids]
         # A crossing near a segment boundary must not promote before the
         # consecutive-step termination timer has had time to expire.
         eligible &= ~self._command_crossed[ids]
-        motion = np.column_stack((self.commands[ids, 0], self._command_motion_sums[ids] / np.maximum(counts[:, None], 1)))
-        self.command_curriculum.update(self._command_bins[ids], scores, eligible, motion=motion)
-        self.command_ranges[[0, 2]] = self.command_curriculum.active_ranges
-        self._command_score_sums[ids] = 0
-        self._command_motion_sums[ids] = 0
-        self._command_settled_steps[ids] = 0
-        self._cycle_error_sums[ids] = 0
-        self._cycle_steps[ids] = 0
-        self._command_cycle_steps[ids] = 0
-        self._command_bins[ids] = -1
-        self._command_crossed[ids] = False
+        forward = self._command_forward_sums[ids] / np.maximum(counts, 1)
+        self.command_curriculum.update(self._command_bins[ids], scores, eligible, self.commands[ids, 0], forward)
+        self.command_ranges[0] = self.command_curriculum.active_range
+        self._clear_segments(ids)
 
     def _observation_terms(self, critic):
         terms = super()._observation_terms(critic)
@@ -493,10 +390,9 @@ class SprintEnv(SprintRobot):
         return np.exp(-np.square(self.filtered_speed - self._forward_velocity()) / self.cfg.rewards.tracking_sigma)
 
     def _reward_prior(self):
+        # Eq. 11 compares q and q_ref at the same instant: the post-step state against the reference at t+dt.
         ids = self.reference.indices
-        aligned = getattr(self.cfg.reference, "prior_reward_time_aligned", False)
-        q_ref = self.q_ref_aligned if aligned else self.q_ref
-        return np.exp(-np.square(self.dof_pos[:, ids] - q_ref[:, ids]) / self.cfg.rewards.prior_sigma).sum(1)
+        return np.exp(-np.square(self.dof_pos[:, ids] - self.q_ref_aligned[:, ids]) / self.cfg.rewards.prior_sigma).sum(1)
 
     def _reward_tracking_ang_vel(self):
         return np.exp(-np.square(self.commands[:, 2] - self.base_ang_vel[:, 2]) / self.cfg.rewards.tracking_ang_sigma)
@@ -509,28 +405,21 @@ class SprintEnv(SprintRobot):
         return -np.sin(yaw) * relative[:, 0] + np.cos(yaw) * relative[:, 1]
 
     def _reward_close_feet(self):
-        separation = self._signed_foot_separation()
-        if not getattr(self.cfg.rewards, "signed_feet_distance", False):
-            separation = np.abs(separation)  # Original paper / legacy checkpoint behavior.
-        return np.maximum(0, self.cfg.rewards.min_feet_distance - separation)
+        # Signed, unlike the paper's absolute distance: reversed left/right ordering is also penalized.
+        return np.maximum(0, self.cfg.rewards.min_feet_distance - self._signed_foot_separation())
 
     def _reward_air_height(self):
         height = self.feet_pos[:, :, 2] - self.feet_ground_height
-        airborne = ~self._feet_contact
-        if getattr(self.cfg.rewards, "air_height_swing_cap", False):
-            airborne &= self.feet_air_time <= (self.cfg.rewards.swing_duty / self.frequency)[:, None]
+        # Credit clearance only within the Eq. 12 swing duration (swing_duty / f), so holding a foot up
+        # cannot outscore velocity tracking. Addition; the paper's kernel is uncapped.
+        airborne = ~self._feet_contact & (self.feet_air_time <= (self.cfg.rewards.swing_duty / self.frequency)[:, None])
         reward = (
             airborne
             * np.exp(-np.abs(height - self.cfg.rewards.feet_clearance_target) / self.cfg.rewards.feet_clearance_std)
         ).sum(1)
-        if getattr(self.cfg.rewards, "air_height_command_gate", False):
-            # Match the reference blend during acceleration/deceleration.
-            # A zero forward command can still request lateral motion/turning.
-            blend = np.clip(np.abs(self.filtered_speed) / self.cfg.reference.blend_speed, 0.0, 1.0)
-            blend = np.square(blend) * (3.0 - 2.0 * blend)
-            blend[np.any(np.abs(self.commands[:, 1:]) > 1e-6, axis=1)] = 1.0
-            reward *= blend
-        return reward
+        # No foot-lift reward while standing: fade in with the reference's speed blend. Addition to the paper.
+        blend = np.clip(np.abs(self.filtered_speed) / self.cfg.reference.blend_speed, 0.0, 1.0)
+        return reward * np.square(blend) * (3.0 - 2.0 * blend)
 
     def _reward_low_speed_air(self):
         return (self.filtered_speed < 1.5) * (~self._feet_contact).all(1)
@@ -556,10 +445,6 @@ class SprintEnv(SprintRobot):
         # Eq. 14 uses the commanded speed, before the reference acceleration ramp.
         forward = 0.1 + 0.05 * self.commands[:, 0]
         return np.square(np.maximum(0, gx - forward) + np.maximum(0, -gx))
-
-    def _reward_torso_roll(self):
-        deadzone = getattr(self.cfg.rewards, "torso_roll_deadzone", 0.1)
-        return np.square(np.maximum(np.abs(self.projected_gravity[:, 1]) - deadzone, 0.0))
 
     def training_state_dict(self):
         state = super().training_state_dict()

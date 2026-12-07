@@ -26,7 +26,7 @@ setup(
         ],
     },
     install_requires=[
-        "mujoco==3.17.0",
+        "mujoco==4.1.0",
         "rsl-rl-lib==5.5.2",
         "torch>=2.6.0",
         "numpy>=1.26",
@@ -34,7 +34,7 @@ setup(
         "tensordict>=0.7.0",
         "tensorboard",
         "viser>=1.1.1,<2",
-        "mjviser==0.0.12",
+        "mjviser==0.0.17",
     ],
     extras_require={"viewer": []},
     entry_points={
@@ -47,7 +47,6 @@ setup(
             "sprint-play=legged_gym.scripts.play:main",
             "sprint-evaluate=legged_gym.scripts.evaluate:main",
             "sprint-reference=legged_gym.scripts.reference:main",
-            "sprint-diagnose=legged_gym.scripts.diagnose:main",
         ]
     },
 )

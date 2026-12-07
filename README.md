@@ -34,7 +34,7 @@ Open the printed Viser URL (default **http://127.0.0.1:8080**) to monitor traini
 sprint-reference
 
 # Trained policy
-sprint-play --checkpoint_path "<model>.pt" --velocity 3 0 0
+sprint-play --checkpoint_path "<model>.pt" --speed 3
 
 # Evaluation
 spectral-prior evaluate
